@@ -172,10 +172,14 @@ func (c *conn) writeLocked(v any) error {
 
 // Client is a connection to one MCP server.
 type Client struct {
-	server string
-	conn   *conn
-	closer io.Closer
+	server       string
+	conn         *conn
+	closer       io.Closer
+	instructions string
 }
+
+// Instructions returns the server's initialization guidance without alteration.
+func (c *Client) Instructions() string { return c.instructions }
 
 type remoteTool struct {
 	Name        string         `json:"name"`
@@ -185,7 +189,7 @@ type remoteTool struct {
 
 // initialize performs the MCP handshake.
 func (c *Client) initialize(ctx context.Context) error {
-	_, err := c.conn.call(ctx, "initialize", map[string]any{
+	raw, err := c.conn.call(ctx, "initialize", map[string]any{
 		"protocolVersion": "2024-11-05",
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "norma", "version": "0.2"},
@@ -193,6 +197,13 @@ func (c *Client) initialize(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var reply struct {
+		Instructions string `json:"instructions"`
+	}
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		return err
+	}
+	c.instructions = reply.Instructions
 	return c.conn.notify("notifications/initialized", map[string]any{})
 }
 
@@ -224,6 +235,7 @@ func (c *Client) wrap(rt remoteTool) tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name:        full,
 		Description: rt.Description,
+		Prompt:      tool.MCPServerPrompt(c.server, c.instructions),
 		Schema:      schema,
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.AskUser("call MCP tool " + full + "?")
