@@ -28,7 +28,10 @@ func NewLS() CoreTool {
 	})
 }
 
-func runLS(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runLS(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	var in struct {
 		Path string `json:"path"`
 	}
@@ -55,6 +58,10 @@ func runLS(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, e
 		}
 		return entries[i].Name() < entries[j].Name()
 	})
+	total := len(entries)
+	if total > maxGlobResults {
+		entries = entries[:maxGlobResults]
+	}
 	var b strings.Builder
 	for _, e := range entries {
 		if e.IsDir() {
@@ -66,6 +73,9 @@ func runLS(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, e
 			size = info.Size()
 		}
 		fmt.Fprintf(&b, "%s\t%d bytes\n", e.Name(), size)
+	}
+	if omitted := total - len(entries); omitted > 0 {
+		fmt.Fprintf(&b, "... [%d more entries omitted] ...\n", omitted)
 	}
 	return Text(Capture(tc, b.String())), nil
 }

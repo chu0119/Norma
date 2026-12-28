@@ -1,9 +1,12 @@
 package tool
 
 import (
+	"bytes"
+	"container/heap"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -35,7 +38,10 @@ func NewGlob() CoreTool {
 	})
 }
 
-func runGlob(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runGlob(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	var in struct {
 		Pattern string `json:"pattern"`
 		Path    string `json:"path"`
@@ -50,12 +56,12 @@ func runGlob(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if root == "" {
 		root = "."
 	}
-	type match struct {
-		path string
-		mod  int64
-	}
-	var matches []match
+	var matches globMatchHeap
+	truncated := false
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		if err != nil {
 			return nil
 		}
@@ -74,11 +80,26 @@ func runGlob(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 			if info, e := d.Info(); e == nil {
 				mod = info.ModTime().UnixNano()
 			}
-			matches = append(matches, match{p, mod})
+			m := globMatch{p, mod}
+			if len(matches) < maxGlobResults {
+				heap.Push(&matches, m)
+				return nil
+			}
+			truncated = true
+			if m.newerThan(matches[0]) {
+				matches[0] = m
+				heap.Fix(&matches, 0)
+			}
 		}
 		return nil
 	})
-	sort.Slice(matches, func(i, j int) bool { return matches[i].mod > matches[j].mod })
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].newerThan(matches[j]) })
+	if len(matches) > maxGlobResults {
+		matches = matches[:maxGlobResults]
+	}
 	if len(matches) == 0 {
 		return Text("No files found"), nil
 	}
@@ -87,7 +108,37 @@ func runGlob(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		b.WriteString(m.path)
 		b.WriteByte('\n')
 	}
+	if truncated {
+		fmt.Fprintf(&b, "... [results truncated: showing first %d matches; refine the pattern for fewer results] ...\n", maxGlobResults)
+	}
 	return Text(Capture(tc, b.String())), nil
+}
+
+type globMatch struct {
+	path string
+	mod  int64
+}
+
+func (m globMatch) newerThan(o globMatch) bool {
+	if m.mod != o.mod {
+		return m.mod > o.mod
+	}
+	return m.path < o.path
+}
+
+// globMatchHeap keeps the newest matches with the worst candidate at the root.
+type globMatchHeap []globMatch
+
+func (h globMatchHeap) Len() int           { return len(h) }
+func (h globMatchHeap) Less(i, j int) bool { return h[j].newerThan(h[i]) }
+func (h globMatchHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *globMatchHeap) Push(x any)        { *h = append(*h, x.(globMatch)) }
+func (h *globMatchHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
 }
 
 func matchGlob(pattern, path string) bool {
@@ -154,7 +205,7 @@ func NewGrep() CoreTool {
 				"-B":          map[string]any{"type": "integer", "description": "Lines of context to show before each match (content mode)."},
 				"-C":          map[string]any{"type": "integer", "description": "Lines of context before and after each match (content mode)."},
 				"multiline":   map[string]any{"type": "boolean", "description": "Multiline mode: . matches newlines and patterns may span lines. Default false."},
-				"head_limit":  map[string]any{"type": "integer", "description": "Limit output to the first N results (lines/files/counts). Default 250; pass 0 for unlimited."},
+				"head_limit":  map[string]any{"type": "integer", "description": "Limit output to the first N results (lines/files/counts). Default 250; pass 0 for no result-count limit (output is still capped at about 8 MiB)."},
 				"offset":      map[string]any{"type": "integer", "description": "Skip the first N results before applying head_limit (paging). Default 0."},
 			},
 			"required": []any{"pattern"},
@@ -166,7 +217,10 @@ func NewGrep() CoreTool {
 	})
 }
 
-func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	var in struct {
 		Pattern    string `json:"pattern"`
 		Path       string `json:"path"`
@@ -185,10 +239,20 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{}, err
 	}
+	clampContext := func(n int) int {
+		if n < 0 {
+			return 0
+		}
+		if n > maxGrepContextLines {
+			return maxGrepContextLines
+		}
+		return n
+	}
 	before, after := in.Before, in.After
 	if in.Context > 0 {
 		before, after = in.Context, in.Context
 	}
+	before, after = clampContext(before), clampContext(after)
 	// RE2 inline flags: (?i) case-insensitive, (?s) dotall for multiline.
 	flags := ""
 	if in.IgnoreCase {
@@ -220,41 +284,107 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if in.LineNums != nil {
 		showLines = *in.LineNums
 	}
+	headLimit := 250
+	if in.HeadLimit != nil {
+		headLimit = *in.HeadLimit
+	}
 
 	// Prefer the ripgrep binary when available; fall back to the Go walk below.
 	if rg := RipgrepPath(); rg != "" {
-		if res, ok := runWithRipgrep(rg, ripgrepReq{
+		if res, ok := runWithRipgrep(ctx, rg, ripgrepReq{
 			pattern: in.Pattern, glob: in.Glob, typ: in.Type, mode: mode,
 			ignoreCase: in.IgnoreCase, multiline: in.Multiline, showLines: showLines,
 			before: before, after: after, root: root, headLimit: in.HeadLimit, offset: in.Offset,
 		}, tc); ok {
 			return res, nil
 		}
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 	}
 
 	typeGlobs := rgTypeGlobs(in.Type)
+	limit := int64(maxGrepFileBytes)
+	limitMiB := 16
+	if in.Multiline {
+		limit = maxGrepMultilineFileBytes
+		limitMiB = 4
+	}
+	budget := pageBudget(headLimit, in.Offset)
+	outBudget := &grepOutputBudget{}
 	var results []grepHit
-	scan := func(p, base string) {
-		fh := scanFile(p, base, re, mode, showLines, in.Multiline, before, after)
-		if fh != nil {
-			results = append(results, *fh)
+	collected := 0
+	skippedLarge := 0
+	budgetExceeded := false
+	scan := func(p, base string) error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		size, isRegular, err := statRegularFile(p)
+		if err != nil || !isRegular {
+			return nil
+		}
+		if size > limit {
+			skippedLarge++
+			return nil
+		}
+		remaining := -1
+		if budget > 0 {
+			remaining = budget - collected
+			if remaining <= 0 {
+				return fs.SkipAll
+			}
+		}
+		maxLines := remaining
+		if maxLines > 0 && mode == "content" {
+			// Leave room for one full context group plus its "--" separator so a
+			// line-budget stop always collects past the page sentinel and
+			// applyHeadOffset can report the remaining results.
+			const maxInt = int(^uint(0) >> 1)
+			extra := before + after + 2
+			if maxLines > maxInt-extra {
+				maxLines = maxInt
+			} else {
+				maxLines += extra
+			}
+		}
+		fh, err := scanFile(ctx, p, base, re, mode, showLines, in.Multiline, before, after, maxLines, limit, outBudget)
+		if err != nil {
+			return err
+		}
+		if fh != nil {
+			if mode != "content" {
+				line := fh.path
+				if mode == "count" {
+					line = fmt.Sprintf("%s: %d", fh.path, fh.count)
+				}
+				if !outBudget.chargeLine(line) {
+					budgetExceeded = true
+					return fs.SkipAll
+				}
+			}
+			results = append(results, *fh)
+			if mode == "content" {
+				collected += len(fh.lines)
+			} else {
+				collected++
+			}
+		}
+		if outBudget.exceeded || (fh != nil && fh.truncatedByBudget) {
+			budgetExceeded = true
+			return fs.SkipAll
+		}
+		if budget > 0 && collected >= budget {
+			return fs.SkipAll
+		}
+		return nil
 	}
 	info, statErr := os.Stat(root)
 	if statErr != nil {
 		return Errorf(fmt.Sprintf("Error: %v", statErr)), nil
 	}
 	if info.IsDir() {
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() {
-				if skipDirs[d.Name()] {
-					return filepath.SkipDir
-				}
-				return nil
-			}
+		_ = walkGrepOrdered(ctx, root, func(p string) error {
 			base := filepath.Base(p)
 			if in.Glob != "" {
 				if ok, _ := filepath.Match(in.Glob, base); !ok {
@@ -264,13 +394,24 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 			if len(typeGlobs) > 0 && !matchAnyGlob(typeGlobs, base) {
 				return nil
 			}
-			scan(p, root)
-			return nil
+			return scan(p, root)
 		})
+		if ctx.Err() != nil {
+			return Result{}, ctx.Err()
+		}
 	} else {
-		scan(root, filepath.Dir(root))
+		if err := scan(root, filepath.Dir(root)); err != nil && err != fs.SkipAll {
+			return Result{}, err
+		}
+		if ctx.Err() != nil {
+			return Result{}, ctx.Err()
+		}
 	}
-	if len(results) == 0 {
+	if len(results) == 0 && !budgetExceeded {
+		if skippedLarge > 0 {
+			out := "No matches found\n" + fmt.Sprintf("... [%d file(s) skipped: larger than %d MiB] ...\n", skippedLarge, limitMiB)
+			return Text(Capture(tc, out)), nil
+		}
 		return Text("No matches found"), nil
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].path < results[j].path })
@@ -291,10 +432,6 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 			lines = append(lines, r.path)
 		}
 	}
-	headLimit := 250
-	if in.HeadLimit != nil {
-		headLimit = *in.HeadLimit
-	}
 	kept, more := applyHeadOffset(lines, headLimit, in.Offset)
 	out := strings.Join(kept, "\n")
 	if len(kept) > 0 {
@@ -302,6 +439,12 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	}
 	if more > 0 {
 		out += fmt.Sprintf("... [%d more result(s) — page with offset=%d, or head_limit=0 for all] ...\n", more, in.Offset+len(kept))
+	}
+	if skippedLarge > 0 {
+		out += fmt.Sprintf("... [%d file(s) skipped: larger than %d MiB] ...\n", skippedLarge, limitMiB)
+	}
+	if budgetExceeded {
+		out += fmt.Sprintf("... [output truncated: exceeded %d MiB] ...\n", maxGrepOutputBytes>>20)
 	}
 	return Text(Capture(tc, out)), nil
 }
@@ -372,73 +515,377 @@ func applyHeadOffset(lines []string, limit, offset int) (kept []string, more int
 	return lines, 0
 }
 
-// grepHit holds one file's grep results.
-type grepHit struct {
-	path  string
-	lines []string
-	count int
+// pageBudget returns how many output entries to collect to serve one page:
+// offset + limit + 1 (the extra entry reveals whether more exist). limit<=0
+// means no cap (-1).
+func pageBudget(limit, offset int) int {
+	if limit <= 0 {
+		return -1
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	const maxInt = int(^uint(0) >> 1)
+	if offset > maxInt-limit-1 {
+		return maxInt
+	}
+	return offset + limit + 1
 }
 
-func scanFile(path, base string, re *regexp.Regexp, mode string, showLines, multiline bool, before, after int) *grepHit {
-	data, err := os.ReadFile(path)
-	if err != nil || isBinary(data) {
+// grepOutputBudget bounds the formatted output collected by the Go grep
+// backend using the same byte budget and per-line overhead as the rg backend.
+type grepOutputBudget struct {
+	used     int
+	exceeded bool
+}
+
+func grepOutputLineBytes(line string) int {
+	return len(line) + 1 + maxRipgrepLineOverhead
+}
+
+func (b *grepOutputBudget) charge(cost int) bool {
+	if b.exceeded || b.used+cost > maxGrepOutputBytes {
+		b.exceeded = true
+		return false
+	}
+	b.used += cost
+	return true
+}
+
+func (b *grepOutputBudget) chargeLine(line string) bool {
+	return b.charge(grepOutputLineBytes(line))
+}
+
+// grepWalkItem is one entry on the ordered traversal frontier. Directory keys
+// carry a trailing separator so that all descendants of a directory sort as a
+// contiguous block, matching string order on full relative paths.
+type grepWalkItem struct {
+	key  string
+	rel  string
+	path string
+	dir  bool
+}
+
+type grepWalkHeap []grepWalkItem
+
+func (h grepWalkHeap) Len() int           { return len(h) }
+func (h grepWalkHeap) Less(i, j int) bool { return h[i].key < h[j].key }
+func (h grepWalkHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *grepWalkHeap) Push(x any)        { *h = append(*h, x.(grepWalkItem)) }
+func (h *grepWalkHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+// walkGrepOrdered visits entries under root in the lexicographic order of their
+// relative path strings (what a full-walk sort by relative path yields), using
+// only a frontier-sized heap so early stopping stays bounded. It mirrors
+// filepath.WalkDir on skipDirs (including a skipped root), unreadable entries
+// and symlinked directories, and stops when visit returns fs.SkipAll.
+func walkGrepOrdered(ctx context.Context, root string, visit func(path string) error) error {
+	rootInfo, err := os.Lstat(root)
+	if err != nil {
 		return nil
 	}
+	if !rootInfo.IsDir() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := visit(root); err != nil && err != fs.SkipAll {
+			return err
+		}
+		return nil
+	}
+	if skipDirs[filepath.Base(root)] {
+		return nil
+	}
+	sep := string(filepath.Separator)
+	h := &grepWalkHeap{{key: "", path: root, dir: true}}
+	for h.Len() > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		it := heap.Pop(h).(grepWalkItem)
+		if it.dir {
+			entries, derr := os.ReadDir(it.path)
+			if derr != nil {
+				continue
+			}
+			for _, e := range entries {
+				rel := e.Name()
+				if it.rel != "" {
+					rel = it.rel + sep + e.Name()
+				}
+				p := filepath.Join(it.path, e.Name())
+				if e.IsDir() {
+					if skipDirs[e.Name()] {
+						continue
+					}
+					heap.Push(h, grepWalkItem{key: rel + sep, rel: rel, path: p, dir: true})
+					continue
+				}
+				heap.Push(h, grepWalkItem{key: rel, rel: rel, path: p})
+			}
+			continue
+		}
+		if verr := visit(it.path); verr != nil {
+			if verr == fs.SkipAll {
+				return nil
+			}
+			return verr
+		}
+	}
+	return nil
+}
+
+// grepHit holds one file's grep results.
+type grepHit struct {
+	path              string
+	lines             []string
+	count             int
+	truncatedByBudget bool
+}
+
+// scanFile searches one file with bounded memory. err is non-nil only on
+// context cancellation; unreadable files are skipped.
+func scanFile(ctx context.Context, path, base string, re *regexp.Regexp, mode string, showLines, multiline bool, before, after, maxLines int, limit int64, out *grepOutputBudget) (*grepHit, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil
+	}
+	defer f.Close()
 	rel := path
 	if r, e := filepath.Rel(base, path); e == nil {
 		rel = r
+	}
+	if multiline {
+		return scanFileMultiline(ctx, f, rel, re, mode, showLines, before, after, maxLines, limit, out)
+	}
+	prefix := make([]byte, 8000)
+	n, rerr := io.ReadFull(f, prefix)
+	if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+	prefix = prefix[:n]
+	if isBinary(prefix) {
+		return nil, nil
+	}
+	remaining := limit - int64(len(prefix))
+	if remaining < 0 {
+		remaining = 0
+	}
+	reader := io.MultiReader(bytes.NewReader(prefix), io.LimitReader(f, remaining))
+	return scanFileStream(ctx, reader, rel, re, mode, showLines, before, after, maxLines, out)
+}
+
+type ringLine struct {
+	idx       int
+	text      string
+	truncated bool
+}
+
+func scanFileStream(ctx context.Context, r io.Reader, rel string, re *regexp.Regexp, mode string, showLines bool, before, after, maxLines int, out *grepOutputBudget) (*grepHit, error) {
+	cur := newLineCursor(r, maxGrepLineBytes)
+	hit := &grepHit{path: rel}
+	if mode != "content" {
+		isCount := mode == "count"
+		matched := 0
+		for {
+			_, _, isMatch, eof, err := cur.nextWithMatch(ctx, re)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, nil
+			}
+			if eof {
+				break
+			}
+			if isMatch {
+				matched++
+				if !isCount {
+					break
+				}
+			}
+		}
+		if matched == 0 {
+			return nil, nil
+		}
+		hit.count = matched
+		return hit, nil
+	}
+
+	hasContext := before > 0 || after > 0
+	prev := -2
+	afterRem := 0
+	matched := 0
+	idx := -1
+	var ring []ringLine
+	pushRing := func(i int, text string, trunc bool) {
+		if before <= 0 {
+			return
+		}
+		ring = append(ring, ringLine{i, text, trunc})
+		if len(ring) > before {
+			ring = ring[len(ring)-before:]
+		}
+	}
+	appendLine := func(i int, text string, trunc bool, sep string) bool {
+		hasSep := hasContext && prev >= 0 && i != prev+1
+		need := 1
+		if hasSep {
+			need++
+		}
+		if maxLines > 0 && len(hit.lines)+need > maxLines {
+			return false
+		}
+		if trunc {
+			text += "… [line truncated]"
+		}
+		var line string
+		if showLines {
+			line = fmt.Sprintf("%s%s%d%s%s", rel, sep, i+1, sep, text)
+		} else {
+			line = fmt.Sprintf("%s%s%s", rel, sep, text)
+		}
+		cost := grepOutputLineBytes(line)
+		if hasSep {
+			cost += grepOutputLineBytes("--")
+		}
+		if !out.charge(cost) {
+			return false
+		}
+		if hasSep {
+			hit.lines = append(hit.lines, "--")
+		}
+		hit.lines = append(hit.lines, line)
+		prev = i
+		return true
+	}
+	for {
+		if maxLines > 0 && len(hit.lines) >= maxLines {
+			break
+		}
+		line, truncated, isMatch, eof, err := cur.nextWithMatch(ctx, re)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, nil
+		}
+		if eof {
+			break
+		}
+		idx++
+		if isMatch {
+			matched++
+			ok := true
+			for _, rl := range ring {
+				if rl.idx <= prev {
+					continue
+				}
+				if !appendLine(rl.idx, rl.text, rl.truncated, "-") {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				break
+			}
+			if !appendLine(idx, line, truncated, ":") {
+				break
+			}
+			pushRing(idx, line, truncated)
+			afterRem = after
+			continue
+		}
+		if afterRem > 0 {
+			if !appendLine(idx, line, truncated, "-") {
+				break
+			}
+			afterRem--
+		}
+		pushRing(idx, line, truncated)
+	}
+	if matched == 0 {
+		return nil, nil
+	}
+	hit.count = matched
+	if out.exceeded {
+		hit.truncatedByBudget = true
+		if len(hit.lines) == 0 {
+			return nil, nil
+		}
+	}
+	return hit, nil
+}
+
+func scanFileMultiline(ctx context.Context, f *os.File, rel string, re *regexp.Regexp, mode string, showLines bool, before, after, maxLines int, limit int64, out *grepOutputBudget) (*grepHit, error) {
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(data) > int(limit) {
+		data = data[:int(limit)]
+	}
+	if isBinary(data) {
+		return nil, nil
 	}
 	lines := strings.Split(string(data), "\n")
 	if n := len(lines); n > 0 && lines[n-1] == "" {
 		lines = lines[:n-1] // drop the empty element from a trailing newline
 	}
-
+	lineStart := make([]int, len(lines))
+	lineEnd := make([]int, len(lines))
+	off := 0
+	for i, ln := range lines {
+		lineStart[i] = off
+		lineEnd[i] = off + len(ln)
+		off += len(ln) + 1 // + newline
+	}
+	hit := make([]bool, len(lines))
+	for _, loc := range re.FindAllIndex(data, -1) {
+		s, e := loc[0], loc[1]
+		i := sort.Search(len(lines), func(k int) bool { return lineEnd[k] >= s })
+		for ; i < len(lines) && lineStart[i] < e; i++ {
+			hit[i] = true
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var matches []int
-	if multiline {
-		// Match against the whole file; a line "matches" if it overlaps any match span.
-		lineStart := make([]int, len(lines))
-		off := 0
-		for i, ln := range lines {
-			lineStart[i] = off
-			off += len(ln) + 1 // + newline
-		}
-		hit := make([]bool, len(lines))
-		for _, loc := range re.FindAllIndex(data, -1) {
-			s, e := loc[0], loc[1]
-			for i := range lines {
-				ls, le := lineStart[i], lineStart[i]+len(lines[i])
-				if s <= le && e > ls {
-					hit[i] = true
-				}
-			}
-		}
-		for i, h := range hit {
-			if h {
-				matches = append(matches, i)
-			}
-		}
-	} else {
-		for i, ln := range lines {
-			if re.MatchString(ln) {
-				matches = append(matches, i)
-			}
+	for i, h := range hit {
+		if h {
+			matches = append(matches, i)
 		}
 	}
 	if len(matches) == 0 {
-		return nil
+		return nil, nil
 	}
 	res := &grepHit{path: rel, count: len(matches)}
 	if mode != "content" {
-		return res
+		return res, nil
 	}
-
-	isMatch := make(map[int]bool, len(matches))
-	for _, m := range matches {
-		isMatch[m] = true
-	}
-	// Collect the set of line indices to print (matches plus context), in order.
-	var order []int
-	seen := map[int]bool{}
+	// matches are ascending, so the context ranges [m-before, m+after] are
+	// ascending too: build the ordered unique line list directly.
+	order := make([]int, 0, len(matches))
+	nextIdx := 0
 	for _, m := range matches {
 		lo, hi := m-before, m+after
 		if lo < 0 {
@@ -447,31 +894,63 @@ func scanFile(path, base string, re *regexp.Regexp, mode string, showLines, mult
 		if hi >= len(lines) {
 			hi = len(lines) - 1
 		}
-		for j := lo; j <= hi; j++ {
-			if !seen[j] {
-				seen[j] = true
-				order = append(order, j)
-			}
+		start := lo
+		if start < nextIdx {
+			start = nextIdx
+		}
+		for j := start; j <= hi; j++ {
+			order = append(order, j)
+		}
+		if hi+1 > nextIdx {
+			nextIdx = hi + 1
+		}
+		if maxLines > 0 && len(order) >= maxLines {
+			break
 		}
 	}
-	sort.Ints(order)
-
 	hasContext := before > 0 || after > 0
 	prev := -2
 	for _, j := range order {
-		if hasContext && prev >= 0 && j != prev+1 {
-			res.lines = append(res.lines, "--") // separate non-contiguous groups
+		hasSep := hasContext && prev >= 0 && j != prev+1
+		need := 1
+		if hasSep {
+			need++
+		}
+		if maxLines > 0 && len(res.lines)+need > maxLines {
+			break
 		}
 		sep := "-" // context line
-		if isMatch[j] {
+		if hit[j] {
 			sep = ":" // matching line
 		}
-		if showLines {
-			res.lines = append(res.lines, fmt.Sprintf("%s%s%d%s%s", rel, sep, j+1, sep, lines[j]))
-		} else {
-			res.lines = append(res.lines, fmt.Sprintf("%s%s%s", rel, sep, lines[j]))
+		text, trunc := truncateUTF8(lines[j], maxGrepLineBytes)
+		if trunc {
+			text += "… [line truncated]"
 		}
+		var line string
+		if showLines {
+			line = fmt.Sprintf("%s%s%d%s%s", rel, sep, j+1, sep, text)
+		} else {
+			line = fmt.Sprintf("%s%s%s", rel, sep, text)
+		}
+		cost := grepOutputLineBytes(line)
+		if hasSep {
+			cost += grepOutputLineBytes("--")
+		}
+		if !out.charge(cost) {
+			break
+		}
+		if hasSep {
+			res.lines = append(res.lines, "--")
+		}
+		res.lines = append(res.lines, line)
 		prev = j
 	}
-	return res
+	if out.exceeded {
+		res.truncatedByBudget = true
+		if len(res.lines) == 0 {
+			return nil, nil
+		}
+	}
+	return res, nil
 }

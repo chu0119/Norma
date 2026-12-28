@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -10,7 +11,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
+
+// maxRipgrepStdoutBytes caps how much rg stdout is read into memory.
+const maxRipgrepStdoutBytes = maxGrepOutputBytes
+
+// maxRipgrepLineOverhead charges a per-line fixed cost (slice element, string
+// header and allocator rounding) against the stdout budget so many short lines
+// cannot grow heap usage far past maxRipgrepStdoutBytes.
+const maxRipgrepLineOverhead = 24
 
 // Ripgrep integration: the Grep tool prefers the ripgrep binary when available
 // (faster, .gitignore-aware, full ripgrep syntax) and falls back to the pure-Go
@@ -27,8 +37,9 @@ import (
 //   - NORMA_RIPGREP_NO_INSTALL=1  use an existing rg but never auto-install
 
 var (
-	rgOnce     sync.Once
-	rgResolved string
+	rgMu   sync.Mutex
+	rgDone bool
+	rgPath string
 )
 
 // RipgrepPath returns the resolved ripgrep binary path, or "" when the pure-Go
@@ -38,8 +49,13 @@ func RipgrepPath() string {
 	if os.Getenv("NORMA_DISABLE_RIPGREP") != "" {
 		return ""
 	}
-	rgOnce.Do(func() { rgResolved = resolveRipgrep() })
-	return rgResolved
+	rgMu.Lock()
+	defer rgMu.Unlock()
+	if !rgDone {
+		rgPath = resolveRipgrep()
+		rgDone = true
+	}
+	return rgPath
 }
 
 // EnsureRipgrep warms ripgrep resolution so the cost (including a possible npm
@@ -100,10 +116,14 @@ type ripgrepReq struct {
 }
 
 // runWithRipgrep runs the query through the rg binary and formats the result.
-// Returns ok=false when rg failed for a real reason (not "no matches"), so the
-// caller falls back to the Go implementation.
-func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
-	args := []string{"--color", "never"}
+// Returns ok=false when rg failed for a real reason (not "no matches") or the
+// context was cancelled, so the caller can fall back to the Go implementation.
+func runWithRipgrep(ctx context.Context, rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
+	fileLimit := int64(maxGrepFileBytes)
+	if r.multiline {
+		fileLimit = maxGrepMultilineFileBytes
+	}
+	args := []string{"--color", "never", "--max-filesize", strconv.FormatInt(fileLimit, 10)}
 	if r.ignoreCase {
 		args = append(args, "-i")
 	}
@@ -140,29 +160,81 @@ func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
 	// Run inside root so printed paths are root-relative (matching the Go impl).
 	dir, target := r.root, "."
 	if st, err := os.Stat(r.root); err == nil && !st.IsDir() {
+		// --max-filesize does not apply to an explicit file argument, so apply
+		// the same gate as the Go backend here; falling back produces the same
+		// skip/error messages.
+		if !st.Mode().IsRegular() || st.Size() > fileLimit {
+			return Result{}, false
+		}
 		dir, target = filepath.Dir(r.root), filepath.Base(r.root)
 	}
 	// `-e pattern --` keeps a pattern/path starting with '-' from being read as a flag.
 	args = append(args, "-e", r.pattern, "--", target)
 
-	cmd := exec.Command(rg, args...)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, rg, args...)
 	cmd.Dir = dir
-	out, err := cmd.Output()
+	cmd.WaitDelay = 2 * time.Second
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		return Result{}, false
+	}
+	if err := cmd.Start(); err != nil {
+		return Result{}, false
+	}
+
+	headLimit := 250
+	if r.headLimit != nil {
+		headLimit = *r.headLimit
+	}
+	lineCap := -1
+	if headLimit > 0 {
+		lineCap = pageBudget(headLimit, r.offset)
+	}
+	cur := newLineCursor(stdout, maxGrepLineBytes)
+	var lines []string
+	totalBytes := 0
+	earlyStop := false
+	budgetExceeded := false
+	for {
+		line, truncated, eof, err := cur.next(runCtx)
+		if err != nil {
+			break
+		}
+		if eof {
+			break
+		}
+		if truncated {
+			line += "… [line truncated]"
+		}
+		lineBytes := len(line) + 1 + maxRipgrepLineOverhead
+		if totalBytes+lineBytes > maxRipgrepStdoutBytes {
+			budgetExceeded = true
+			cancel()
+			break
+		}
+		totalBytes += lineBytes
+		lines = append(lines, line)
+		if lineCap > 0 && len(lines) >= lineCap {
+			earlyStop = true
+			cancel()
+			break
+		}
+	}
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return Result{}, false
+	}
+	if !earlyStop && !budgetExceeded && waitErr != nil {
 		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() == 1 {
+		if errors.As(waitErr, &ee) && ee.ExitCode() == 1 {
 			return Text("No matches found"), true // rg exit 1 = no matches
 		}
 		return Result{}, false // real failure → Go fallback
 	}
-	trimmed := strings.TrimRight(string(out), "\n")
-	if trimmed == "" {
+	if len(lines) == 0 && !budgetExceeded {
 		return Text("No matches found"), true
-	}
-	lines := strings.Split(trimmed, "\n")
-	headLimit := 250
-	if r.headLimit != nil {
-		headLimit = *r.headLimit
 	}
 	kept, more := applyHeadOffset(lines, headLimit, r.offset)
 	res := strings.Join(kept, "\n")
@@ -171,6 +243,9 @@ func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
 	}
 	if more > 0 {
 		res += fmt.Sprintf("... [%d more result(s) — page with offset=%d, or head_limit=0 for all] ...\n", more, r.offset+len(kept))
+	}
+	if budgetExceeded {
+		res += fmt.Sprintf("... [output truncated: exceeded %d MiB] ...\n", maxRipgrepStdoutBytes>>20)
 	}
 	return Text(Capture(tc, res)), true
 }
