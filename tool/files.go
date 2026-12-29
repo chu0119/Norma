@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // NewRead builds the Read tool: reads a file with cat -n style line numbers and
@@ -59,9 +60,19 @@ func runRead(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
 	defer f.Close()
+	// A context cancellation closes the file so a blocked FIFO/pipe read
+	// returns instead of hanging forever.
+	stopRead := context.AfterFunc(ctx, func() {
+		_ = f.SetReadDeadline(time.Now())
+		_ = f.Close()
+	})
+	defer stopRead()
 	prefix := make([]byte, 8000)
 	n, rerr := io.ReadFull(f, prefix)
 	if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+		if cerr := ctx.Err(); cerr != nil {
+			return Result{}, cerr
+		}
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, rerr)), nil
 	}
 	prefix = prefix[:n]
@@ -85,6 +96,9 @@ func runRead(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 	for produced < limit {
 		line, truncated, eof, err := cur.next(ctx)
 		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return Result{}, cerr
+			}
 			return Result{}, err
 		}
 		if eof {
@@ -259,6 +273,9 @@ func runEdit(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	content := string(data)
 	count := strings.Count(content, in.OldString)
 	if count == 0 {
@@ -272,6 +289,9 @@ func runEdit(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 		updated = strings.ReplaceAll(content, in.OldString, in.NewString)
 	} else {
 		updated = strings.Replace(content, in.OldString, in.NewString, 1)
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
 	}
 	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil

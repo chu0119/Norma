@@ -101,9 +101,12 @@ func TestGrepContextClampedToMax(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := run(t, NewGrep(), dir, map[string]any{"pattern": "MATCH", "output_mode": "content", "-C": 100}).Flatten()
-	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	lines := resultLines(out)
 	if len(lines) != 2*maxGrepContextLines+1 {
 		t.Fatalf("expected %d lines, got %d:\n%s", 2*maxGrepContextLines+1, len(lines), out)
+	}
+	if !strings.Contains(out, "context lines clamped to 10") {
+		t.Fatalf("missing clamp notice: %q", out)
 	}
 	if !strings.HasPrefix(lines[0], "f.txt-15-L015") {
 		t.Fatalf("first context line = %q, want line 15", lines[0])
@@ -170,6 +173,32 @@ func TestGlobCapsResults(t *testing.T) {
 	}
 	if !strings.Contains(lines[len(lines)-1], "truncated") || !strings.Contains(lines[len(lines)-1], fmt.Sprintf("%d", maxGlobResults)) {
 		t.Fatalf("missing truncation note: %q", lines[len(lines)-1])
+	}
+}
+
+func TestLSCapsResults(t *testing.T) {
+	dir := t.TempDir()
+	const n = maxGlobResults + 1
+	for i := 0; i < n; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%04d.txt", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, _ := json.Marshal(map[string]any{})
+	res, err := NewLS().Call(context.Background(), raw, &ToolContext{WorkingDir: dir, MaxOutputChars: 1 << 20})
+	if err != nil {
+		t.Fatalf("ls: %v", err)
+	}
+	out := res.Flatten()
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != maxGlobResults+1 {
+		t.Fatalf("expected %d entries + 1 note line, got %d", maxGlobResults, len(lines))
+	}
+	if !strings.HasPrefix(lines[0], "f0000.txt\t") || !strings.HasPrefix(lines[maxGlobResults-1], "f1999.txt\t") {
+		t.Fatalf("unexpected retained window: first=%q last=%q", lines[0], lines[maxGlobResults-1])
+	}
+	if lines[len(lines)-1] != "... [1 more entries omitted] ..." {
+		t.Fatalf("missing omission note: %q", lines[len(lines)-1])
 	}
 }
 
@@ -286,7 +315,7 @@ func TestGrepDefaultHeadLimitEarlyStop(t *testing.T) {
 	if got := resultLines(out); len(got) != 250 {
 		t.Fatalf("default head_limit kept %d lines, want 250", len(got))
 	}
-	if !strings.Contains(out, "1 more result(s)") {
+	if !strings.Contains(out, "results truncated: more result(s) exist") {
 		t.Fatalf("missing paging hint: tail=%q", out[max(0, len(out)-160):])
 	}
 }

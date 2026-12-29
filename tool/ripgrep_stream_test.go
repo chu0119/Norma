@@ -196,12 +196,18 @@ func TestRipgrepAllowsSmallSingleFileRoot(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "small.txt"), []byte("work\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	fake := writeFakeRG(t, t.TempDir(), "rg-small", "echo 'small.txt:1:fake-hit'\n")
+	fake := writeFakeRG(t, t.TempDir(), "rg-small",
+		"found=0\n"+
+			"for a in \"$@\"; do\n"+
+			"  if [ \"$a\" = \"--with-filename\" ]; then found=1; fi\n"+
+			"done\n"+
+			"if [ \"$found\" != \"1\" ]; then exit 2; fi\n"+
+			"echo 'small.txt:1:fake-hit'\n")
 	withRipgrepPath(t, fake)
 
 	out := run(t, NewGrep(), dir, map[string]any{"pattern": "work", "path": "small.txt", "output_mode": "content"}).Flatten()
 	if !strings.Contains(out, "small.txt:1:fake-hit") {
-		t.Fatalf("small single file should go through rg, got %q", out)
+		t.Fatalf("small single file should go through rg with filename prefix, got %q", out)
 	}
 }
 
@@ -232,7 +238,7 @@ func TestRipgrepDefaultHeadLimitEarlyStops(t *testing.T) {
 	if strings.Count(out, "f.txt:1:match") != 250 {
 		t.Fatalf("expected 250 kept lines, got %d", strings.Count(out, "f.txt:1:match"))
 	}
-	if !strings.Contains(out, "1 more result(s)") {
+	if !strings.Contains(out, "results truncated: more result(s) exist") {
 		t.Fatalf("missing paging hint: %q", out)
 	}
 	if strings.Contains(out, "exceeded 8 MiB") {
@@ -322,7 +328,7 @@ func TestRipgrepExplicitHeadLimitWithOffset(t *testing.T) {
 		t.Fatalf("runWithRipgrep ok=false: %q", res.Flatten())
 	}
 	out := res.Flatten()
-	for _, want := range []string{"f.txt:2:match", "f.txt:3:match", "f.txt:4:match", "1 more result(s)", "offset=4"} {
+	for _, want := range []string{"f.txt:2:match", "f.txt:3:match", "f.txt:4:match", "results truncated: more result(s) exist", "offset=4"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing %q: %q", want, out)
 		}
@@ -331,5 +337,117 @@ func TestRipgrepExplicitHeadLimitWithOffset(t *testing.T) {
 		if strings.Contains(out, bad) {
 			t.Fatalf("output leaked %q: %q", bad, out)
 		}
+	}
+}
+
+func TestRipgrepCancelsWhileWrapperHoldsStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake rg shell script requires a unix shell")
+	}
+	dir := t.TempDir()
+	rg := writeFakeRG(t, t.TempDir(), "rg-wrapper", "sleep 5 &\nwait\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+	done := make(chan bool, 1)
+	go func() {
+		_, ok := runWithRipgrep(ctx, rg, ripgrepReq{pattern: "x", mode: "content", root: dir}, &ToolContext{WorkingDir: dir})
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("canceled run must return ok=false")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("runWithRipgrep hung after cancel while wrapper child held stdout")
+	}
+}
+
+func TestRipgrepPassesSortPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake rg shell script requires a unix shell")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	body := "printf '%s\\n' \"$@\" > '" + argsFile + "'\n" +
+		"echo 'f.txt:1:match'\n"
+	rg := writeFakeRG(t, t.TempDir(), "rg-args", body)
+	res, ok := runWithRipgrep(context.Background(), rg, ripgrepReq{
+		pattern: "match", mode: "content", showLines: true, root: dir,
+	}, &ToolContext{WorkingDir: dir})
+	if !ok {
+		t.Fatalf("runWithRipgrep ok=false: %q", res.Flatten())
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read args: %v", err)
+	}
+	if !strings.Contains(string(args), "--sort\npath\n") {
+		t.Fatalf("rg args missing deterministic --sort path: %q", args)
+	}
+}
+
+func TestRipgrepReportsOversizeSkippedFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake rg shell script requires a unix shell")
+	}
+	t.Setenv("NORMA_DISABLE_RIPGREP", "")
+	dir := t.TempDir()
+	writeSparseTextFile(t, filepath.Join(dir, "big.txt"), "needle at start\n", int64(maxGrepFileBytes)+(1<<20))
+	if err := os.WriteFile(filepath.Join(dir, "small.txt"), []byte("needle here\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fake := writeFakeRG(t, t.TempDir(), "rg-match", "echo 'small.txt:1:needle'\n")
+	withRipgrepPath(t, fake)
+	out := run(t, NewGrep(), dir, map[string]any{"pattern": "needle", "output_mode": "content"}).Flatten()
+	if !strings.Contains(out, "small.txt:1:needle") || !strings.Contains(out, "1 file(s) skipped: larger than 16 MiB") {
+		t.Fatalf("rg output missing matches or skipped-file note: %q", out)
+	}
+}
+
+func TestRipgrepNoMatchesStillReportsSkippedFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake rg shell script requires a unix shell")
+	}
+	t.Setenv("NORMA_DISABLE_RIPGREP", "")
+	dir := t.TempDir()
+	writeSparseTextFile(t, filepath.Join(dir, "big.txt"), "needle at start\n", int64(maxGrepFileBytes)+(1<<20))
+	fake := writeFakeRG(t, t.TempDir(), "rg-nomatch", "exit 1\n")
+	withRipgrepPath(t, fake)
+	out := run(t, NewGrep(), dir, map[string]any{"pattern": "needle", "output_mode": "content"}).Flatten()
+	if !strings.Contains(out, "No matches found") || !strings.Contains(out, "1 file(s) skipped: larger than 16 MiB") {
+		t.Fatalf("rg no-match output missing skipped-file note: %q", out)
+	}
+}
+
+func TestRipgrepNormalizesCountFormat(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake rg shell script requires a unix shell")
+	}
+	t.Setenv("NORMA_DISABLE_RIPGREP", "")
+	dir := t.TempDir()
+	fake := writeFakeRG(t, t.TempDir(), "rg-count", "echo 'f.txt:2'\n")
+	withRipgrepPath(t, fake)
+	out := strings.TrimSpace(run(t, NewGrep(), dir, map[string]any{"pattern": "needle", "output_mode": "count"}).Flatten())
+	if out != "f.txt: 2" {
+		t.Fatalf("rg count output = %q, want %q", out, "f.txt: 2")
+	}
+}
+
+func TestRipgrepContextClampNote(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake rg shell script requires a unix shell")
+	}
+	t.Setenv("NORMA_DISABLE_RIPGREP", "")
+	dir := t.TempDir()
+	fake := writeFakeRG(t, t.TempDir(), "rg-ctx", "echo 'f.txt:25:MATCH'\n")
+	withRipgrepPath(t, fake)
+	out := run(t, NewGrep(), dir, map[string]any{"pattern": "MATCH", "output_mode": "content", "-C": 50}).Flatten()
+	if !strings.Contains(out, "f.txt:25:MATCH") || !strings.Contains(out, "context lines clamped to 10") {
+		t.Fatalf("rg context output missing clamp note: %q", out)
 	}
 }

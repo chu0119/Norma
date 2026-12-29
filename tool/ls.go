@@ -1,9 +1,11 @@
 package tool
 
 import (
+	"container/heap"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -45,23 +47,19 @@ func runLS(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if dir == "" {
 		dir = "."
 	}
-	entries, err := os.ReadDir(dir)
+	entries, total, err := readLSDir(ctx, dir)
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return Result{}, cerr
+		}
 		return Errorf(fmt.Sprintf("Error listing %s: %v", in.Path, err)), nil
 	}
-	if len(entries) == 0 {
+	if total == 0 {
 		return Text("(empty directory)"), nil
 	}
 	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].IsDir() != entries[j].IsDir() {
-			return entries[i].IsDir() // directories first
-		}
-		return entries[i].Name() < entries[j].Name()
+		return lsEntryLess(entries[i], entries[j])
 	})
-	total := len(entries)
-	if total > maxGlobResults {
-		entries = entries[:maxGlobResults]
-	}
 	var b strings.Builder
 	for _, e := range entries {
 		if e.IsDir() {
@@ -78,4 +76,66 @@ func runLS(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		fmt.Fprintf(&b, "... [%d more entries omitted] ...\n", omitted)
 	}
 	return Text(Capture(tc, b.String())), nil
+}
+
+const lsReadBatch = 256
+
+func lsEntryLess(a, b os.DirEntry) bool {
+	if a.IsDir() != b.IsDir() {
+		return a.IsDir() // directories first
+	}
+	return a.Name() < b.Name()
+}
+
+// lsEntryHeap keeps the first maxGlobResults entries in lsEntryLess order,
+// with the worst retained entry at the root, so LS memory stays bounded.
+type lsEntryHeap []os.DirEntry
+
+func (h lsEntryHeap) Len() int           { return len(h) }
+func (h lsEntryHeap) Less(i, j int) bool { return lsEntryLess(h[j], h[i]) }
+func (h lsEntryHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *lsEntryHeap) Push(x any)        { *h = append(*h, x.(os.DirEntry)) }
+func (h *lsEntryHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+func readLSDir(ctx context.Context, dir string) ([]os.DirEntry, int, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	kept := make(lsEntryHeap, 0, maxGlobResults)
+	total := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		batch, rerr := f.ReadDir(lsReadBatch)
+		for _, e := range batch {
+			total++
+			if len(kept) < maxGlobResults {
+				heap.Push(&kept, e)
+				continue
+			}
+			if lsEntryLess(e, kept[0]) {
+				kept[0] = e
+				heap.Fix(&kept, 0)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, 0, rerr
+		}
+		if len(batch) == 0 {
+			break
+		}
+	}
+	return []os.DirEntry(kept), total, nil
 }

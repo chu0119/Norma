@@ -201,9 +201,9 @@ func NewGrep() CoreTool {
 				"output_mode": map[string]any{"type": "string", "description": "files_with_matches (default) | content | count"},
 				"-i":          map[string]any{"type": "boolean", "description": "Case-insensitive."},
 				"-n":          map[string]any{"type": "boolean", "description": "Show line numbers (content mode). Default true."},
-				"-A":          map[string]any{"type": "integer", "description": "Lines of context to show after each match (content mode)."},
-				"-B":          map[string]any{"type": "integer", "description": "Lines of context to show before each match (content mode)."},
-				"-C":          map[string]any{"type": "integer", "description": "Lines of context before and after each match (content mode)."},
+				"-A":          map[string]any{"type": "integer", "description": "Lines of context to show after each match (content mode; clamped to 10)."},
+				"-B":          map[string]any{"type": "integer", "description": "Lines of context to show before each match (content mode; clamped to 10)."},
+				"-C":          map[string]any{"type": "integer", "description": "Lines of context before and after each match (content mode; clamped to 10)."},
 				"multiline":   map[string]any{"type": "boolean", "description": "Multiline mode: . matches newlines and patterns may span lines. Default false."},
 				"head_limit":  map[string]any{"type": "integer", "description": "Limit output to the first N results (lines/files/counts). Default 250; pass 0 for no result-count limit (output is still capped at about 8 MiB)."},
 				"offset":      map[string]any{"type": "integer", "description": "Skip the first N results before applying head_limit (paging). Default 0."},
@@ -248,11 +248,12 @@ func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 		}
 		return n
 	}
-	before, after := in.Before, in.After
+	rawBefore, rawAfter := in.Before, in.After
 	if in.Context > 0 {
-		before, after = in.Context, in.Context
+		rawBefore, rawAfter = in.Context, in.Context
 	}
-	before, after = clampContext(before), clampContext(after)
+	before, after := clampContext(rawBefore), clampContext(rawAfter)
+	contextClamped := rawBefore > maxGrepContextLines || rawAfter > maxGrepContextLines
 	// RE2 inline flags: (?i) case-insensitive, (?s) dotall for multiline.
 	flags := ""
 	if in.IgnoreCase {
@@ -288,13 +289,22 @@ func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 	if in.HeadLimit != nil {
 		headLimit = *in.HeadLimit
 	}
+	contextNote := ""
+	if mode == "content" && contextClamped {
+		contextNote = fmt.Sprintf("... [context lines clamped to %d] ...\n", maxGrepContextLines)
+	}
 
 	// Prefer the ripgrep binary when available; fall back to the Go walk below.
-	if rg := RipgrepPath(); rg != "" {
+	rg, rerr := ripgrepPath(ctx)
+	if rerr != nil {
+		return Result{}, rerr
+	}
+	if rg != "" {
 		if res, ok := runWithRipgrep(ctx, rg, ripgrepReq{
 			pattern: in.Pattern, glob: in.Glob, typ: in.Type, mode: mode,
 			ignoreCase: in.IgnoreCase, multiline: in.Multiline, showLines: showLines,
 			before: before, after: after, root: root, headLimit: in.HeadLimit, offset: in.Offset,
+			skipAudit: true, contextNote: contextNote,
 		}, tc); ok {
 			return res, nil
 		}
@@ -316,6 +326,7 @@ func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 	collected := 0
 	skippedLarge := 0
 	budgetExceeded := false
+	resultsTruncated := false
 	scan := func(p, base string) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -332,6 +343,7 @@ func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 		if budget > 0 {
 			remaining = budget - collected
 			if remaining <= 0 {
+				resultsTruncated = true
 				return fs.SkipAll
 			}
 		}
@@ -375,6 +387,7 @@ func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 			return fs.SkipAll
 		}
 		if budget > 0 && collected >= budget {
+			resultsTruncated = true
 			return fs.SkipAll
 		}
 		return nil
@@ -408,9 +421,13 @@ func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 		}
 	}
 	if len(results) == 0 && !budgetExceeded {
+		notes := ""
 		if skippedLarge > 0 {
-			out := "No matches found\n" + fmt.Sprintf("... [%d file(s) skipped: larger than %d MiB] ...\n", skippedLarge, limitMiB)
-			return Text(Capture(tc, out)), nil
+			notes += fmt.Sprintf("... [%d file(s) skipped: larger than %d MiB] ...\n", skippedLarge, limitMiB)
+		}
+		notes += contextNote
+		if notes != "" {
+			return Text(Capture(tc, "No matches found\n"+notes)), nil
 		}
 		return Text("No matches found"), nil
 	}
@@ -438,13 +455,20 @@ func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 		out += "\n"
 	}
 	if more > 0 {
-		out += fmt.Sprintf("... [%d more result(s) — page with offset=%d, or head_limit=0 for all] ...\n", more, in.Offset+len(kept))
+		if resultsTruncated || budgetExceeded {
+			out += fmt.Sprintf("... [results truncated: more result(s) exist — page with offset=%d, or head_limit=0 for all] ...\n", in.Offset+len(kept))
+		} else {
+			out += fmt.Sprintf("... [%d more result(s) — page with offset=%d, or head_limit=0 for all] ...\n", more, in.Offset+len(kept))
+		}
 	}
 	if skippedLarge > 0 {
 		out += fmt.Sprintf("... [%d file(s) skipped: larger than %d MiB] ...\n", skippedLarge, limitMiB)
 	}
 	if budgetExceeded {
 		out += fmt.Sprintf("... [output truncated: exceeded %d MiB] ...\n", maxGrepOutputBytes>>20)
+	}
+	if contextNote != "" {
+		out += contextNote
 	}
 	return Text(Capture(tc, out)), nil
 }

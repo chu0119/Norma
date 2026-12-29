@@ -57,7 +57,9 @@ func newLineCursor(r io.Reader, maxLineBytes int) *lineCursor {
 // next returns the next line without its trailing newline (a CR is kept). Lines
 // longer than maxLineBytes are cut on a UTF-8 boundary and flagged truncated; the
 // rest of such a line is discarded without buffering. eof is true only when no
-// bytes remain. ctx is checked before and periodically during reads.
+// bytes remain. ctx is checked before and periodically between reads; callers
+// reading a potentially blocking source must make it cancellable (close it or
+// set a read deadline on cancellation).
 func (c *lineCursor) next(ctx context.Context) (line string, truncated, eof bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return "", false, false, err

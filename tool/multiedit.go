@@ -66,6 +66,9 @@ func runMultiEdit(ctx context.Context, input json.RawMessage, tc *ToolContext) (
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	content := string(data)
 	total := 0
 	for i, e := range in.Edits {
@@ -88,6 +91,9 @@ func runMultiEdit(ctx context.Context, input json.RawMessage, tc *ToolContext) (
 			content = strings.Replace(content, e.OldString, e.NewString, 1)
 		}
 		total += count
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
