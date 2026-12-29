@@ -129,7 +129,11 @@ func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeou
 			if strings.TrimSpace(output) == "" {
 				output = "(no output)"
 			}
-			return Errorf(fmt.Sprintf("%s\n\n[exit code %d]", Capture(tc, output), info.ExitCode)), nil
+			msg := fmt.Sprintf("%s\n\n[exit code %d]", Capture(tc, output), info.ExitCode)
+			if note := exitStatusNote(info.ExitCode); note != "" {
+				msg += "\n" + note
+			}
+			return Errorf(msg), nil
 		}
 		if strings.TrimSpace(output) == "" {
 			output = "(command produced no output)"
@@ -179,7 +183,11 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 			if out == "" {
 				out = "(no output)"
 			}
-			return Errorf(fmt.Sprintf("%s\n\n[exit code %d]", out, ee.ExitCode())), nil
+			msg := fmt.Sprintf("%s\n\n[exit code %d]", out, ee.ExitCode())
+			if note := exitStatusNote(ee.ExitCode()); note != "" {
+				msg += "\n" + note
+			}
+			return Errorf(msg), nil
 		}
 		return Errorf(fmt.Sprintf("%s\n\n[failed to run: %v]", out, err)), nil
 	}

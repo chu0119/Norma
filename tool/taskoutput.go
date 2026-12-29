@@ -66,6 +66,9 @@ func runTaskOutput(ctx context.Context, input json.RawMessage, tc *ToolContext) 
 	header := fmt.Sprintf("[task %s | %s", info.ID, info.Status)
 	if info.Status == TaskCompleted || info.Status == TaskFailed {
 		header += fmt.Sprintf(" | exit %d", info.ExitCode)
+		if note := exitStatusNote(info.ExitCode); note != "" {
+			header += " (" + note + ")"
+		}
 	}
 	header += "]\n"
 	return Text(Capture(tc, header+out)), nil

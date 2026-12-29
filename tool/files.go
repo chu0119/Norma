@@ -1,12 +1,15 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // NewRead builds the Read tool: reads a file with cat -n style line numbers and
@@ -32,9 +35,10 @@ func NewRead() CoreTool {
 	})
 }
 
-const maxLineLen = 2000
-
-func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runRead(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	var in struct {
 		FilePath string `json:"file_path"`
 		Offset   int    `json:"offset"`
@@ -51,44 +55,75 @@ func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if info.IsDir() {
 		return Errorf(fmt.Sprintf("Error: %s is a directory, not a file. Use LS or Glob to list its contents.", in.FilePath)), nil
 	}
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
-	if isBinary(data) {
-		return Text(fmt.Sprintf("[binary file %s not shown — %d bytes]", in.FilePath, len(data))), nil
+	defer f.Close()
+	// A context cancellation closes the file so a blocked FIFO/pipe read
+	// returns instead of hanging forever.
+	stopRead := context.AfterFunc(ctx, func() {
+		_ = f.SetReadDeadline(time.Now())
+		_ = f.Close()
+	})
+	defer stopRead()
+	prefix := make([]byte, 8000)
+	n, rerr := io.ReadFull(f, prefix)
+	if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+		if cerr := ctx.Err(); cerr != nil {
+			return Result{}, cerr
+		}
+		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, rerr)), nil
 	}
-	lines := strings.Split(string(data), "\n")
-	start := 0
-	if in.Offset > 0 {
-		start = in.Offset - 1
+	prefix = prefix[:n]
+	if isBinary(prefix) {
+		return Text(fmt.Sprintf("[binary file %s not shown — %d bytes]", in.FilePath, info.Size())), nil
 	}
-	if start > len(lines) {
-		start = len(lines)
+	reader := io.MultiReader(bytes.NewReader(prefix), f)
+	cur := newLineCursor(reader, maxGrepLineBytes)
+	skip := 0
+	if in.Offset > 1 {
+		skip = in.Offset - 1
 	}
 	limit := in.Limit
 	if limit <= 0 {
 		limit = 2000
 	}
-	end := start + limit
-	if end > len(lines) {
-		end = len(lines)
-	}
+	budget := maxOut(tc) + readOutputBonus
 	var b strings.Builder
-	for i := start; i < end; i++ {
-		line := lines[i]
-		if len(line) > maxLineLen {
-			line = line[:maxLineLen] + "… [line truncated]"
+	lineNo := 0
+	produced := 0
+	for produced < limit {
+		line, truncated, eof, err := cur.next(ctx)
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return Result{}, cerr
+			}
+			return Result{}, err
 		}
-		fmt.Fprintf(&b, "%6d\t%s\n", i+1, line)
+		if eof {
+			break
+		}
+		lineNo++
+		if lineNo <= skip {
+			continue
+		}
+		if truncated {
+			line += "… [line truncated]"
+		}
+		fmt.Fprintf(&b, "%6d\t%s\n", lineNo, line)
+		produced++
+		if b.Len() > budget {
+			break
+		}
 	}
 	if b.Len() == 0 {
-		if len(data) == 0 {
+		if info.Size() == 0 {
 			return Text("(file is empty)"), nil
 		}
 		return Text("(no lines in the requested range)"), nil
 	}
-	return Text(readCapture(tc, b.String(), start)), nil
+	return Text(readCapture(tc, b.String(), skip)), nil
 }
 
 // readOutputBonus lifts the Read tool's output budget above the shared default
@@ -160,7 +195,10 @@ func NewWrite() CoreTool {
 	})
 }
 
-func runWrite(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runWrite(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	var in struct {
 		FilePath string `json:"file_path"`
 		Content  string `json:"content"`
@@ -211,7 +249,10 @@ func NewEdit() CoreTool {
 	})
 }
 
-func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runEdit(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	var in struct {
 		FilePath   string `json:"file_path"`
 		OldString  string `json:"old_string"`
@@ -225,9 +266,15 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		return Errorf("Error: old_string and new_string are identical"), nil
 	}
 	path := resolvePath(tc, in.FilePath)
+	if size, isRegular, serr := statRegularFile(path); serr == nil && isRegular && size > maxEditFileBytes {
+		return Errorf(fmt.Sprintf("file too large to edit in memory (%d bytes; limit %d bytes)", size, maxEditFileBytes)), nil
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
 	}
 	content := string(data)
 	count := strings.Count(content, in.OldString)
@@ -242,6 +289,9 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		updated = strings.ReplaceAll(content, in.OldString, in.NewString)
 	} else {
 		updated = strings.Replace(content, in.OldString, in.NewString, 1)
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
 	}
 	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil

@@ -40,7 +40,10 @@ func NewMultiEdit() CoreTool {
 	})
 }
 
-func runMultiEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runMultiEdit(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	var in struct {
 		FilePath string `json:"file_path"`
 		Edits    []struct {
@@ -56,13 +59,22 @@ func runMultiEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Re
 		return Errorf("Error: no edits provided"), nil
 	}
 	path := resolvePath(tc, in.FilePath)
+	if size, isRegular, serr := statRegularFile(path); serr == nil && isRegular && size > maxEditFileBytes {
+		return Errorf(fmt.Sprintf("file too large to edit in memory (%d bytes; limit %d bytes)", size, maxEditFileBytes)), nil
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	content := string(data)
 	total := 0
 	for i, e := range in.Edits {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 		if e.OldString == e.NewString {
 			return Errorf(fmt.Sprintf("Error in edit %d: old_string and new_string are identical", i+1)), nil
 		}
@@ -79,6 +91,9 @@ func runMultiEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Re
 			content = strings.Replace(content, e.OldString, e.NewString, 1)
 		}
 		total += count
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
