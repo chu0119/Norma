@@ -180,6 +180,7 @@ func TestDeepSeekSearchURL(t *testing.T) {
 func TestDeepSeekSearchRequestAndParse(t *testing.T) {
 	var gotAuth, gotPath, gotMethod string
 	var gotBody struct {
+		Type        string `json:"type"`
 		Query       string `json:"query"`
 		Count       int    `json:"count"`
 		NeedContent bool   `json:"need_content"`
@@ -194,7 +195,7 @@ func TestDeepSeekSearchRequestAndParse(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"results":[
-			{"title":"First","url":"https://a.example/1","snippet":"short snippet"},
+			{"title":"First","url":"https://a.example/1","snippet":"short snippet","site_name":"A Site","date":"2026-06-01T08:00:00+08:00","rerank_score":2.4,"authority":3},
 			{"title":"Dup","url":"https://a.example/1","snippet":"dup"},
 			{"title":"No URL","url":""},
 			{"title":"","url":"https://b.example/2","summary":"summary text"},
@@ -222,7 +223,7 @@ func TestDeepSeekSearchRequestAndParse(t *testing.T) {
 	if gotAuth != "Bearer secret-key" {
 		t.Errorf("Authorization = %q", gotAuth)
 	}
-	if gotBody.Query != "find me" || gotBody.Count != 3 || !gotBody.NeedContent {
+	if gotBody.Type != "text" || gotBody.Query != "find me" || gotBody.Count != 3 || !gotBody.NeedContent {
 		t.Errorf("request body wrong: %+v", gotBody)
 	}
 	if len(got) != 3 {
@@ -230,6 +231,10 @@ func TestDeepSeekSearchRequestAndParse(t *testing.T) {
 	}
 	if got[0].Title != "First" || got[0].Description != "short snippet" || got[0].Position != 1 {
 		t.Errorf("first result wrong: %+v", got[0])
+	}
+	if got[0].SiteName != "A Site" || got[0].PublishedAt != "2026-06-01T08:00:00+08:00" || got[0].Score != 2.4 ||
+		got[0].Authority == nil || *got[0].Authority != 3 {
+		t.Errorf("deepseek metadata not preserved: %+v", got[0])
 	}
 	// Empty title falls back to the host; summary is used when snippet is empty.
 	if got[1].Title != "b.example" || got[1].Description != "summary text" {
@@ -255,6 +260,27 @@ func TestDeepSeekSearchHTTPAndAPIErrors(t *testing.T) {
 		t.Fatalf("HTTP error should carry status and body, got %v", err)
 	}
 
+	for status, want := range map[int]string{
+		http.StatusPaymentRequired:    "balance insufficient",
+		http.StatusRequestTimeout:     "retryable",
+		http.StatusServiceUnavailable: "retryable",
+		http.StatusBadRequest:         "rejected",
+	} {
+		srvStatus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"error":{"message":"detail"}}`)
+		}))
+		p, err := newSearchProvider(WebSearchConfig{Backend: "deepseek", DeepSeekBaseURL: srvStatus.URL, DeepSeekAPIKey: "k"})
+		if err != nil {
+			srvStatus.Close()
+			t.Fatal(err)
+		}
+		if _, err := p.Search(context.Background(), "q", 5); err == nil || !strings.Contains(strings.ToLower(err.Error()), want) {
+			srvStatus.Close()
+			t.Fatalf("HTTP %d error = %v, want %q", status, err, want)
+		}
+		srvStatus.Close()
+	}
 	if _, err := parseDeepSeekResults([]byte(`{"error":{"message":"quota exhausted"}}`), 5); err == nil || !strings.Contains(err.Error(), "quota exhausted") {
 		t.Fatalf("API error payload should surface, got %v", err)
 	}

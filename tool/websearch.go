@@ -20,6 +20,11 @@ type SearchResult struct {
 	URL         string `json:"url"`
 	Description string `json:"description"`
 	Position    int    `json:"position"`
+	// DeepSeek Search API metadata (optional; other backends leave these empty).
+	SiteName    string  `json:"site_name,omitempty"`
+	PublishedAt string  `json:"published_at,omitempty"`
+	Score       float64 `json:"score,omitempty"`
+	Authority   *int    `json:"authority,omitempty"`
 }
 
 // searchProvider is a pluggable web-search backend. Search-only by design —
@@ -529,6 +534,7 @@ func (p *deepseekProvider) Search(ctx context.Context, query string, limit int) 
 		limit = deepseekMaxResultCount
 	}
 	body, err := json.Marshal(map[string]any{
+		"type":         "text",
 		"query":        query,
 		"count":        limit,
 		"need_content": true,
@@ -554,7 +560,21 @@ func (p *deepseekProvider) Search(ctx context.Context, query string, limit int) 
 		return nil, fmt.Errorf("could not read DeepSeek search response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("DeepSeek search returned HTTP %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 300))
+		detail := truncate(strings.TrimSpace(string(raw)), 300)
+		switch resp.StatusCode {
+		case http.StatusPaymentRequired:
+			return nil, fmt.Errorf("DeepSeek search balance insufficient (HTTP 402): top up the account before retrying: %s", detail)
+		case http.StatusUnauthorized:
+			return nil, fmt.Errorf("DeepSeek search API key invalid (HTTP 401): %s", detail)
+		case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+			return nil, fmt.Errorf("DeepSeek search request rejected (HTTP %d): %s", resp.StatusCode, detail)
+		case http.StatusRequestTimeout, http.StatusTooManyRequests:
+			return nil, fmt.Errorf("DeepSeek search HTTP %d (retryable): %s", resp.StatusCode, detail)
+		}
+		if resp.StatusCode >= 500 {
+			return nil, fmt.Errorf("DeepSeek search HTTP %d (retryable): %s", resp.StatusCode, detail)
+		}
+		return nil, fmt.Errorf("DeepSeek search returned HTTP %d: %s", resp.StatusCode, detail)
 	}
 	return parseDeepSeekResults(raw, limit)
 }
@@ -565,12 +585,15 @@ func (p *deepseekProvider) Search(ctx context.Context, query string, limit int) 
 func parseDeepSeekResults(raw []byte, limit int) ([]SearchResult, error) {
 	var payload struct {
 		Results []struct {
-			Title    string `json:"title"`
-			URL      string `json:"url"`
-			Snippet  string `json:"snippet"`
-			Summary  string `json:"summary"`
-			Content  string `json:"content"`
-			SiteName string `json:"site_name"`
+			Title       string  `json:"title"`
+			URL         string  `json:"url"`
+			Snippet     string  `json:"snippet"`
+			Summary     string  `json:"summary"`
+			Content     string  `json:"content"`
+			SiteName    string  `json:"site_name"`
+			Date        string  `json:"date"`
+			RerankScore float64 `json:"rerank_score"`
+			Authority   *int    `json:"authority"`
 		} `json:"results"`
 		Error *struct {
 			Message string `json:"message"`
@@ -617,6 +640,10 @@ func parseDeepSeekResults(raw []byte, limit int) ([]SearchResult, error) {
 			URL:         rawURL,
 			Description: desc,
 			Position:    len(out) + 1,
+			SiteName:    strings.TrimSpace(r.SiteName),
+			PublishedAt: strings.TrimSpace(r.Date),
+			Score:       r.RerankScore,
+			Authority:   r.Authority,
 		})
 	}
 	return out, nil
