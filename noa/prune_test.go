@@ -133,15 +133,15 @@ func TestStripOrphanedToolCalls(t *testing.T) {
 	}
 }
 
-// The Compress call is the addressable anchor of a block's summary. It must
-// survive even after hide-compress-calls removed its result.
-func TestStripOrphanedToolCallsExemptsCompress(t *testing.T) {
+// An unpaired Compress call is just as invalid to strict providers as any other
+// orphaned tool call; only a call that still has its result may stay.
+func TestStripOrphanedToolCallsDropsUnpairedCompress(t *testing.T) {
 	msgs := []CoreMessage{
 		{ID: "c1", Role: RoleAssistant, ContentType: CTToolCall, ToolCallID: "t1", ToolName: CompressToolName},
 	}
 	got := stripOrphanedToolCalls(msgs)
-	if len(got) != 1 {
-		t.Fatalf("stripOrphanedToolCalls dropped the Compress call: %v", ids(got))
+	if len(got) != 0 {
+		t.Fatalf("stripOrphanedToolCalls kept an unpaired Compress call: %v", ids(got))
 	}
 }
 

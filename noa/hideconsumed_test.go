@@ -28,9 +28,10 @@ func hideWith(msgs []CoreMessage, st CompressionState) []CoreMessage {
 	return io.Messages
 }
 
-// A live block's Compress call stays: prune exempts it from orphan stripping
-// precisely because it anchors the summary in the conversation flow.
-func TestHideKeepsActiveBlockCall(t *testing.T) {
+// A successful Compress exchange is redundant once its block exists: the
+// summary is rendered in context and archived, while the call would keep its
+// arguments and reasoning run alive forever. The whole exchange is dropped.
+func TestHideDropsSuccessfulBlockExchange(t *testing.T) {
 	st := CreateInitialState("s", "/a")
 	b := block("b1", 1, "gone")
 	b.CompressCallID = "t1"
@@ -41,8 +42,8 @@ func TestHideKeepsActiveBlockCall(t *testing.T) {
 		compressResult("r1", "t1"),
 	}
 	got := hideWith(msgs, st)
-	if len(got) != 2 {
-		t.Fatalf("got %v, want the live block's call kept", ids(got))
+	if len(got) != 0 {
+		t.Fatalf("got %v, want the successful Compress exchange dropped", ids(got))
 	}
 }
 
@@ -85,10 +86,8 @@ func TestHideKeepsRecentOrphanedCalls(t *testing.T) {
 // copy inside the call arguments earns nothing.
 func TestHideStubsSummaryOfKeptCall(t *testing.T) {
 	st := CreateInitialState("s", "/a")
-	b := block("b1", 1, "gone")
-	b.CompressCallID = "t1"
-	st.Blocks = []CompressionBlock{b}
-
+	// An orphan call with no block is a failure the model should still see; its
+	// long summary argument is stubbed rather than echoed in full.
 	long := strings.Repeat("detail ", 500)
 	got := hideWith([]CoreMessage{compressCall("c1", "t1", long), compressResult("r1", "t1")}, st)
 
@@ -108,10 +107,6 @@ func TestHideStubsSummaryOfKeptCall(t *testing.T) {
 
 func TestHideLeavesShortSummaryAlone(t *testing.T) {
 	st := CreateInitialState("s", "/a")
-	b := block("b1", 1, "gone")
-	b.CompressCallID = "t1"
-	st.Blocks = []CompressionBlock{b}
-
 	short := "a brief summary"
 	msgs := []CoreMessage{compressCall("c1", "t1", short), compressResult("r1", "t1")}
 	got := hideWith(msgs, st)
@@ -123,10 +118,6 @@ func TestHideLeavesShortSummaryAlone(t *testing.T) {
 // Mangling arguments would be worse than leaving them long.
 func TestHideLeavesUnparseableArgumentsAlone(t *testing.T) {
 	st := CreateInitialState("s", "/a")
-	b := block("b1", 1, "gone")
-	b.CompressCallID = "t1"
-	st.Blocks = []CompressionBlock{b}
-
 	broken := CoreMessage{
 		ID: "c1", Role: RoleAssistant, ContentType: CTToolCall,
 		ToolCallID: "t1", ToolName: CompressToolName, Text: "not json at all",
@@ -141,10 +132,6 @@ func TestHideLeavesUnparseableArgumentsAlone(t *testing.T) {
 // the model between turns.
 func TestHidePreservesStringifiedContent(t *testing.T) {
 	st := CreateInitialState("s", "/a")
-	b := block("b1", 1, "gone")
-	b.CompressCallID = "t1"
-	st.Blocks = []CompressionBlock{b}
-
 	inner, _ := json.Marshal([]map[string]any{{
 		"startId": "m1", "endId": "m2", "summary": strings.Repeat("d", 500),
 	}})
@@ -167,10 +154,6 @@ func TestHidePreservesStringifiedContent(t *testing.T) {
 // Providers that prefix the arguments with prose must keep that prefix.
 func TestHidePreservesTextPrefix(t *testing.T) {
 	st := CreateInitialState("s", "/a")
-	b := block("b1", 1, "gone")
-	b.CompressCallID = "t1"
-	st.Blocks = []CompressionBlock{b}
-
 	args, _ := json.Marshal(map[string]any{
 		"content": []map[string]any{{"startId": "m1", "endId": "m2", "summary": strings.Repeat("d", 500)}},
 	})

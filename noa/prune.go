@@ -175,10 +175,6 @@ func prune(io NodeIO, _ PipelineContext) NodeIO {
 }
 
 // stripOrphanedToolCalls drops a tool call whose result is gone.
-//
-// Compress is exempt: its call is the addressable anchor of a block's summary in
-// the conversation flow, and it must survive even after hide-compress-calls has
-// removed the result.
 func stripOrphanedToolCalls(msgs []CoreMessage) []CoreMessage {
 	haveResult := map[string]bool{}
 	for _, m := range msgs {
@@ -188,8 +184,7 @@ func stripOrphanedToolCalls(msgs []CoreMessage) []CoreMessage {
 	}
 	out := make([]CoreMessage, 0, len(msgs))
 	for _, m := range msgs {
-		if m.ContentType == CTToolCall && m.ToolCallID != "" &&
-			m.ToolName != CompressToolName && !haveResult[m.ToolCallID] {
+		if m.ContentType == CTToolCall && m.ToolCallID != "" && !haveResult[m.ToolCallID] {
 			continue
 		}
 		out = append(out, m)

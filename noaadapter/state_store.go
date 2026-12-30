@@ -11,7 +11,11 @@ import (
 )
 
 // stateFileVersion guards against silently misreading a future format.
-const stateFileVersion = 1
+//
+// v2: message ids over canonicalized JSON tool arguments (see canonical.go).
+// v1 files are read and migrated against the first projected view; see
+// migrate.go.
+const stateFileVersion = 2
 
 // stateFile is the on-disk shape of the compression state.
 type stateFile struct {
@@ -69,6 +73,9 @@ type StateStore struct {
 	cache noa.CompressionState
 	// loaded marks the cache as populated.
 	loaded bool
+	// legacy is true when the on-disk file was v1 and still needs its message
+	// ids migrated to the canonical scheme.
+	legacy bool
 }
 
 // NewStateStore returns a store writing to <root>/state.json. An empty root
@@ -90,6 +97,7 @@ func (s *StateStore) Save(st noa.CompressionState) error {
 	defer s.mu.Unlock()
 	s.cache = noa.CloneState(st)
 	s.loaded = true
+	s.legacy = false
 	if s.path == "" {
 		return nil
 	}
@@ -125,6 +133,13 @@ func (s *StateStore) Exists() bool {
 	return err == nil
 }
 
+// Legacy reports whether the loaded state came from the v1 (raw-JSON id) format.
+func (s *StateStore) Legacy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.legacy
+}
+
 func (s *StateStore) readFile(sessionID, archiveRoot string) (noa.CompressionState, error) {
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
@@ -137,10 +152,11 @@ func (s *StateStore) readFile(sessionID, archiveRoot string) (noa.CompressionSta
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return noa.CreateInitialState(sessionID, archiveRoot), fmt.Errorf("parse state file: %w", err)
 	}
-	if f.Version != stateFileVersion {
+	if f.Version != stateFileVersion && f.Version != 1 {
 		return noa.CreateInitialState(sessionID, archiveRoot),
 			fmt.Errorf("state file version %d, want %d", f.Version, stateFileVersion)
 	}
+	s.legacy = f.Version == 1
 	return fromFile(f, sessionID, archiveRoot), nil
 }
 

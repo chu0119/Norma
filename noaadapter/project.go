@@ -101,7 +101,7 @@ func projectBlock(role llm.Role, b llm.ContentBlock, toolNames map[string]string
 	case llm.BlockToolUse:
 		return noa.CoreMessage{
 			Role: noa.RoleAssistant, ContentType: noa.CTToolCall,
-			ToolName: b.Name, ToolCallID: b.ID, Text: string(b.Input),
+			ToolName: b.Name, ToolCallID: b.ID, Text: canonicalJSON(string(b.Input)),
 		}, true
 
 	case llm.BlockToolResult:
@@ -255,10 +255,14 @@ func rebuildBlock(b llm.ContentBlock, c noa.CoreMessage, sc *Sidecar, opts Reass
 		b.Signature = sc.Signatures[c.ID]
 
 	case llm.BlockToolUse:
-		// Only replace the arguments if the rewrite is still valid JSON.
-		// Writing a malformed payload back would break the call itself.
-		if c.Text != string(b.Input) && json.Valid([]byte(c.Text)) {
-			b.Input = json.RawMessage(c.Text)
+		// Only replace the arguments if the rewrite is still valid JSON and
+		// actually changes the value. Writing a malformed payload back would
+		// break the call itself; treating whitespace-only differences as a
+		// rewrite would drop a valid provider signature on every transcript
+		// resume.
+		ct := canonicalJSON(c.Text)
+		if !sameToolInput(ct, string(b.Input)) && json.Valid([]byte(ct)) {
+			b.Input = json.RawMessage(ct)
 			// Gemini's thought_signature is issued for the functionCall part as
 			// the model emitted it. Replaying it over rewritten arguments is the
 			// same mismatch the BlockThinking case above refuses to create, so

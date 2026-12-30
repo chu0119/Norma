@@ -8,25 +8,26 @@ import (
 // hideCompressCalls trims the historical Compress calls still sitting in the
 // view.
 //
-// A Compress call carries its full summary text in its arguments. Once the
-// block is gone that text is pure waste; while the block is alive the text is
-// still redundant, because the summary is already rendered in context AND
-// stored in the archive. So: drop the calls whose blocks are gone, and stub the
-// arguments of the ones that remain.
+// A successful Compress exchange is pure overhead once its block exists: the
+// summary is already rendered in context and stored in the archive, while the
+// call still carries its arguments and the model's reasoning for that turn.
+// Keeping the call alive also pinned its reasoning run in place forever — prune
+// treats a visible assistant act as a reason to rescue its reasoning, and
+// Compress is hard-protected, so every compression added a new uncompressible
+// thinking turn. That feedback loop is why long sessions kept compressing and
+// filling back up.
 //
-// The calls of live blocks are NOT dropped: prune exempts Compress from orphan
-// stripping precisely because that call is the summary's addressable anchor in
-// the conversation flow.
+// Therefore every call that produced a block (active or later absorbed) is
+// dropped together with its result. Prune runs after this stage and strips the
+// now-orphaned reasoning. Failure feedback still matters: the last few calls
+// with no block at all (calls that just failed) remain visible with their
+// arguments stubbed so the model can see what it got wrong without re-reading a
+// full summary.
 func hideCompressCalls(io NodeIO, _ PipelineContext) NodeIO {
-	allBlockCallIDs := map[string]bool{}
-	activeCallIDs := map[string]bool{}
+	blockCallIDs := map[string]bool{}
 	for _, b := range io.State.Blocks {
-		if b.CompressCallID == "" {
-			continue
-		}
-		allBlockCallIDs[b.CompressCallID] = true
-		if b.Active {
-			activeCallIDs[b.CompressCallID] = true
+		if b.CompressCallID != "" {
+			blockCallIDs[b.CompressCallID] = true
 		}
 	}
 
@@ -38,21 +39,17 @@ func hideCompressCalls(io NodeIO, _ PipelineContext) NodeIO {
 	for i := len(io.Messages) - 1; i >= 0 && kept < KeepLastOrphaned; i-- {
 		m := io.Messages[i]
 		if m.ContentType == CTToolCall && m.ToolName == CompressToolName &&
-			m.ToolCallID != "" && !allBlockCallIDs[m.ToolCallID] {
+			m.ToolCallID != "" && !blockCallIDs[m.ToolCallID] {
 			orphanKeep[m.ToolCallID] = true
 			kept++
 		}
-	}
-
-	keep := func(callID string) bool {
-		return activeCallIDs[callID] || orphanKeep[callID]
 	}
 
 	// Identify the exchanges to remove wholesale.
 	dropCallIDs := map[string]bool{}
 	for _, m := range io.Messages {
 		if m.ContentType == CTToolCall && m.ToolName == CompressToolName &&
-			m.ToolCallID != "" && !keep(m.ToolCallID) {
+			m.ToolCallID != "" && !orphanKeep[m.ToolCallID] {
 			dropCallIDs[m.ToolCallID] = true
 		}
 	}
@@ -67,6 +64,10 @@ func hideCompressCalls(io NodeIO, _ PipelineContext) NodeIO {
 		}
 		out = append(out, m)
 	}
+	// Dropping a call can strand the reasoning run that preceded it. Clean it
+	// here as well as in prune: prune is skipped when a session has no blocks,
+	// but failed-orphan trimming still happens in that state.
+	out = stripOrphanedReasoning(out)
 	io.Messages = out
 	return io
 }

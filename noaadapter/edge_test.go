@@ -341,7 +341,7 @@ func TestTagInjectionIsIdempotentAcrossTurns(t *testing.T) {
 func TestStateStoreForwardIncompatibility(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "state.json"),
-		[]byte(`{"version":2,"blocks":[{"blockId":"b1","tier":1,"active":true}]}`), 0o644); err != nil {
+		[]byte(`{"version":3,"blocks":[{"blockId":"b1","tier":1,"active":true}]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	got, err := NewStateStore(root).Load("s", "/a")

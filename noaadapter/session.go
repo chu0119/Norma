@@ -2,6 +2,7 @@ package noaadapter
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -90,6 +91,22 @@ type Session struct {
 	// providerTokensAt is the compression count when providerTokens was
 	// reported, so a figure that predates a compression can be recognised.
 	providerTokensAt int
+	// lastViewCompressionCount is the compression count of the most recent
+	// View. A token figure handed to Pre before the next View describes the
+	// request built from that view; if a compression happened in between, the
+	// figure is stale and must not overwrite the post-compression baseline.
+	lastViewCompressionCount int
+	// providerAdjusted marks providerTokens as a post-compression approximation
+	// rather than a fresh provider measurement; drift diagnostics skip it.
+	providerAdjusted bool
+	// driftStreak counts consecutive fresh samples where the local estimate
+	// overshot the provider's authoritative count. Used only for a rate-limited
+	// warning, never to override the provider.
+	driftStreak int
+	driftWarned bool
+	// needsMigration is set when state.json was loaded from the legacy v1
+	// format whose message IDs were derived from raw, non-canonical JSON.
+	needsMigration bool
 
 	cfg      noa.Config
 	store    *StateStore
@@ -144,6 +161,7 @@ func newSession(o Options) (*Session, error) {
 		}
 	}
 	s.state = st
+	s.needsMigration = s.store.Legacy()
 	return s, nil
 }
 
@@ -178,6 +196,9 @@ func (s *Session) View(msgs []llm.Message) []llm.Message {
 	defer s.mu.Unlock()
 
 	cores, sc := Project(msgs)
+	if s.needsMigration {
+		s.migrateLegacyIDs(cores)
+	}
 	tokens := s.resolveTokenCount(cores)
 	s.lastTokenCount = tokens
 
@@ -199,6 +220,7 @@ func (s *Session) View(msgs []llm.Message) []llm.Message {
 		TokenCount: tokens,
 	})
 	s.state = res.State
+	s.lastViewCompressionCount = s.state.Stats.CompressionCount
 	s.sidecar = sc
 	s.lastTruncatedCount = res.TruncatedCount
 
@@ -221,6 +243,48 @@ func (s *Session) View(msgs []llm.Message) []llm.Message {
 	return out
 }
 
+// migrateLegacyIDs upgrades a v1 state to canonical message ids on the first
+// projected view. Callers hold the session lock.
+func (s *Session) migrateLegacyIDs(cores []noa.CoreMessage) {
+	st := s.state
+	mapped, warns, unresolved, err := migrateLegacyState(st, cores, s.cfg)
+	for _, w := range warns {
+		s.warn("legacy state: " + w)
+	}
+	if err != nil {
+		s.warn("legacy state: " + err.Error())
+	}
+	if err != nil || unresolved > 0 {
+		now := s.now()
+		rb := noa.RebuildStateFromLog(noa.RebuildInput{
+			Messages:    cores,
+			Config:      s.cfg,
+			Archiver:    NewReuseArchiver(s.root),
+			SessionID:   st.SessionID,
+			ArchiveRoot: s.root,
+			CreatedAt:   now.Format(time.RFC3339),
+			Now:         now.Unix(),
+		})
+		for _, w := range rb.Warnings {
+			s.warn("legacy rebuild: " + w)
+		}
+		if len(rb.State.Blocks) > 0 || len(st.Blocks) == 0 {
+			mapped = rb.State
+			s.warn("legacy state migrated by rebuilding " + itoa(rb.Replayed) + " compression(s) from history")
+		} else if err != nil {
+			mapped = noa.CreateInitialState(st.SessionID, s.root)
+			s.warn("legacy state migration failed and rebuild found no blocks; starting from empty state")
+		} else {
+			s.warn("legacy state migration incomplete; rebuild found no blocks, keeping mapped coverage")
+		}
+	}
+	s.state = mapped
+	s.needsMigration = false
+	if err := s.store.Save(s.state); err != nil {
+		s.warn("legacy state save failed: " + err.Error())
+	}
+}
+
 // nudgeAllowed gates injection on the failure ladder.
 //
 // After MaxCompressAttempts consecutive failures or outright refusals, nudging
@@ -236,6 +300,14 @@ func (s *Session) nudgeAllowed(tokenCount int) bool {
 		return true
 	}
 	floor := noa.NudgeGrowthFloor(s.cfg)
+	// A release step larger than a quarter of the window cannot lift before
+	// the next request overflows; small windows would otherwise silence nudging
+	// for most of their remaining capacity.
+	if limit := s.cfg.ModelContextLimit; limit > 0 {
+		if cap := max(1000, limit/4); floor > cap {
+			floor = cap
+		}
+	}
 	if tokenCount-s.suppressedAtTokens >= floor {
 		s.attempts = 0
 		s.suppressedAtTokens = 0
@@ -328,6 +400,7 @@ func (s *Session) resolveTokenCount(cores []noa.CoreMessage) int {
 	est := estimateProjectedTokens(cores, s.state, s.cfg)
 	p := s.providerTokens
 	if p <= 0 {
+		s.driftStreak = 0
 		return est
 	}
 	// Floor-stale: the provider figure was reported before the most recent
@@ -335,9 +408,27 @@ func (s *Session) resolveTokenCount(cores []noa.CoreMessage) int {
 	// would keep the pressure ladder pinned at the pre-compression size and
 	// re-trigger an emergency the model already resolved.
 	if s.providerTokensAt < s.lastCompressAt {
+		s.driftStreak = 0
 		return est
 	}
-	return max(est, p)
+	// Once we have a fresh provider measurement, it is the authority. The local
+	// estimate is only a fallback: it cannot see what the provider sends onward
+	// (for example a gateway that drops historical reasoning) and taking its max
+	// made a high estimate permanently outvote the real usage, driving endless
+	// emergency compressions.
+	if !s.providerAdjusted {
+		driftLimit := p + p/4
+		if est > driftLimit {
+			s.driftStreak++
+			if s.driftStreak >= 2 && !s.driftWarned {
+				s.driftWarned = true
+				s.warn(fmt.Sprintf("token estimate drift: local=%d provider=%d — provider count is authoritative", est, p))
+			}
+		} else {
+			s.driftStreak = 0
+		}
+	}
+	return p
 }
 
 // estimateProjectedTokens sizes the view that will actually be SENT: the pruned
@@ -383,6 +474,19 @@ func (s *Session) applyCompression(ranges []noa.CompressRange, callID string) no
 		s.attempts = 0
 		s.suppressedAtTokens = 0
 		s.lastCompressAt = s.state.Stats.CompressionCount
+		// A provider figure measured before this compression still anchors the
+		// request size; lower it by the reclaimed amount instead of falling back
+		// to the (possibly overestimated) local projection. The next fresh
+		// provider report replaces this approximation.
+		if s.providerTokens > 0 {
+			adj := s.providerTokens - res.TokensCompressed
+			if adj < 1 {
+				adj = 1
+			}
+			s.providerTokens = adj
+			s.providerTokensAt = s.state.Stats.CompressionCount
+			s.providerAdjusted = true
+		}
 		// The view changed, so a range that was dead before may not be now.
 		s.deadRange.Reset()
 		if err := s.store.Save(s.state); err != nil {
@@ -426,11 +530,25 @@ func (s *Session) noteFailedAttempt() {
 }
 
 // noteProviderTokens records the input size the provider reported.
+//
+// The number arrives on the next Pre, after the previous response. It describes
+// the request built from the previous View, so when a Compress ran in between
+// (incrementing CompressionCount) the figure predates the new state. Storing it
+// against the current count would make a stale pre-compression number look
+// fresh and pin the ladder high; ignore it and keep the post-compression
+// baseline until the provider measures the smaller request.
 func (s *Session) noteProviderTokens(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if n <= 0 {
+		return
+	}
+	if s.lastViewCompressionCount < s.state.Stats.CompressionCount {
+		return
+	}
 	s.providerTokens = n
-	s.providerTokensAt = s.state.Stats.CompressionCount
+	s.providerTokensAt = s.lastViewCompressionCount
+	s.providerAdjusted = false
 }
 
 // setEmergencyFloor arms or clears the post-overflow ceiling.

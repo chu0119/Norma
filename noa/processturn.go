@@ -80,8 +80,9 @@ func ProcessTurn(in ProcessTurnInput) ProcessTurnResult {
 //
 //	assign-refs          refs must exist before anything can address a message
 //	sync-blocks          block liveness before prune decides what to hide
+//	hide-compress-calls  drop consumed Compress exchanges before prune so their
+//	                     reasoning runs are stripped with the calls
 //	prune                the view must be final before it is measured
-//	hide-compress-calls  trims history that prune left behind
 //	emergency-truncate   runs BEFORE the nudge so the nudge can report it
 //	nudge-inject         appends to a view nothing else will touch
 func pipelineNodes() []PipelineNode {
@@ -89,8 +90,8 @@ func pipelineNodes() []PipelineNode {
 }
 
 // sizingNodes is the prefix of the pipeline that decides how big the request
-// will be: refs, block liveness, prune, and the compress-call trim. None of
-// them reads TokenCount, which is exactly why they can run BEFORE the size is
+// will be: refs, block liveness, compress-call trimming, prune. None of them
+// reads TokenCount, which is exactly why they can run BEFORE the size is
 // known. Everything after them (emergency-truncate, nudge-inject) reads the
 // size and must not run inside a measurement — emergency-truncate in particular
 // would shrink the very view being measured.
@@ -98,8 +99,8 @@ func sizingNodes() []PipelineNode {
 	return []PipelineNode{
 		assignRefsNode(),
 		syncBlocksNode(),
-		pruneNode(),
 		hideCompressCallsNode(),
+		pruneNode(),
 	}
 }
 
